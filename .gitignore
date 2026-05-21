@@ -9,57 +9,37 @@ env/
 venv/
 .venv/
 .ENV
-.ENV.local
-.env
-.env.local
-.env.*
-.env.local.*
-.python-version
+.venv.bak/
 pip-log.txt
 pip-delete-this-directory.txt
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.log
+.git/refs/original/
+.hypothesis/
 
 # Dependencies
 requirements.txt.bak
-requirements-dev.txt
-requirements-test.txt
-*.egg-info/
-.eggs/
-.tox/
-.coverage
-htmlcov/
-.coverage.*
-.nox/
-.pytest_cache/
-.mypy_cache/
-.hypothesis/
 
-# Build artifacts
-build/
-dist/
-*.egg
-*.whl
-*.zip
-*.tar.gz
-*.tar.bz2
-*.tar.xz
-*.tar.zst
+# Environment
+.env
+.env.local
+*.env
 
 # IDE
 .vscode/
 .idea/
 *.swp
 *.swo
-*~
-.DS_Store
-Thumbs.db
-
-# Logs
-*.log
 *.tmp
 
-# Coverage
-coverage/
-htmlcov/
-.coverage
-.coverage.*
+# Build artifacts
+dist/
+build/
+*.egg-info/
 ```

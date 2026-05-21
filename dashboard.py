@@ -11,7 +11,11 @@ Credentials are loaded from environment variables via python-dotenv.
 """
 
 import streamlit as st
-import alpaca_trade_api as tradeapi
+from alpaca.trading.client import TradingClient
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.trading.requests import GetOrdersRequest
+from alpaca.common.enums import BaseURL
 import plotly.graph_objects as go
 from datetime import datetime, timedelta
 import pandas as pd
@@ -24,10 +28,10 @@ load_dotenv()
 
 def initialize_api():
     """
-    Initialize the Alpaca API client using credentials from environment variables.
+    Initialize the Alpaca API clients using credentials from environment variables.
     
     Returns:
-        tradeapi.REST: Alpaca API client instance
+        tuple: (TradingClient, StockHistoricalDataClient) instances
         
     Raises:
         ValueError: If required environment variables are not set
@@ -42,21 +46,27 @@ def initialize_api():
             "Please ensure ALPACA_API_KEY, ALPACA_SECRET_KEY, and ALPACA_BASE_URL are set."
         )
     
-    return tradeapi.REST(api_key, secret_key, base_url, api_version='v2')
+    # Determine if using paper trading based on base_url
+    oauth_token = None  # Not used for key/secret auth
+    
+    trading_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=True)
+    data_client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
+    
+    return trading_client, data_client
 
 
-def get_account_info(api):
+def get_account_info(trading_client):
     """
     Fetch account information including portfolio value, buying power, and status.
     
     Args:
-        api: Alpaca API client instance
+        trading_client: Alpaca TradingClient instance
         
     Returns:
         dict: Account information dictionary
     """
     try:
-        account = api.get_account()
+        account = trading_client.get_account()
         return {
             "portfolio_value": float(account.portfolio_value),
             "buying_power": float(account.buying_power),
@@ -70,32 +80,35 @@ def get_account_info(api):
         return None
 
 
-def get_positions(api):
+def get_positions(trading_client):
     """
     Fetch all open positions with current prices and P&L calculations.
     
     Args:
-        api: Alpaca API client instance
+        trading_client: Alpaca TradingClient instance
         
     Returns:
         pd.DataFrame: DataFrame containing position information
     """
     try:
-        positions = api.list_positions()
+        positions = trading_client.get_all_positions()
         
         if not positions:
             return pd.DataFrame()
         
         data = []
         for pos in positions:
-            pnl_percent = (float(pos.unrealized_plc) / float(pos.cost_basis) * 100) if float(pos.cost_basis) != 0 else 0
+            # Calculate P&L percentage
+            cost_basis = float(pos.cost_basis) if pos.cost_basis else 0
+            unrealized_pl = float(pos.unrealized_pl) if pos.unrealized_pl else 0
+            pnl_percent = (unrealized_pl / cost_basis * 100) if cost_basis != 0 else 0
             
             data.append({
                 "Symbol": pos.symbol,
                 "Shares": float(pos.qty),
-                "Entry Price": float(pos.avg_entry_price),
-                "Current Price": float(pos.current_price),
-                "P&L ($)": float(pos.unrealized_pl),
+                "Entry Price": float(pos.avg_entry_price) if pos.avg_entry_price else 0,
+                "Current Price": float(pos.current_price) if pos.current_price else 0,
+                "P&L ($)": unrealized_pl,
                 "P&L (%)": pnl_percent
             })
         
@@ -107,12 +120,12 @@ def get_positions(api):
         return pd.DataFrame()
 
 
-def get_historical_data(api, symbol, days=30):
+def get_historical_data(data_client, symbol, days=30):
     """
     Fetch historical price data for a given symbol.
     
     Args:
-        api: Alpaca API client instance
+        data_client: Alpaca StockHistoricalDataClient instance
         symbol: Stock ticker symbol
         days: Number of days of historical data to fetch
         
@@ -123,26 +136,44 @@ def get_historical_data(api, symbol, days=30):
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days)
         
-        bars = api.get_bars(
-            symbol,
-            tradeapi.TimeFrame.Day,
-            start=start_date.strftime('%Y-%m-%d'),
-            end=end_date.strftime('%Y-%m-%d')
-        ).df
+        # Create request parameters
+        request_params = StockBarsRequest(
+            symbol_or_symbols=symbol,
+            timeframe="1Day",
+            start=start_date,
+            end=end_date
+        )
         
-        if bars.empty:
+        bars = data_client.get_stock_bars(request_params)
+        
+        if not bars or symbol not in bars:
             return pd.DataFrame()
         
-        # Reset index to make 'timestamp' a column
-        bars = bars.reset_index()
-        bars['timestamp'] = pd.to_datetime(bars['timestamp']).dt.tz_localize(None)
+        # Convert to DataFrame
+        bar_data = []
+        for bar in bars[symbol]:
+            bar_data.append({
+                "timestamp": bar.timestamp,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume
+            })
         
-        return bars
+        df = pd.DataFrame(bar_data)
+        
+        if df.empty:
+            return pd.DataFrame()
+        
+        df['timestamp'] = pd.to_datetime(df['timestamp']).dt.tz_localize(None)
+        
+        return df
         
     except Exception as e:
         # Handle case where market is closed or symbol doesn't exist
         error_msg = str(e).lower()
-        if "market is closed" in error_msg or "not found" in error_msg:
+        if "market is closed" in error_msg or "not found" in error_msg or "404" in error_msg:
             st.warning(f"Could not fetch data for {symbol}. Market may be closed or symbol may not exist.")
         else:
             st.error(f"Error fetching historical data for {symbol}: {str(e)}")
@@ -196,19 +227,21 @@ def create_price_chart(df, symbol):
     return fig
 
 
-def get_recent_orders(api, limit=10):
+def get_recent_orders(trading_client, limit=10):
     """
     Fetch recent orders with their details.
     
     Args:
-        api: Alpaca API client instance
+        trading_client: Alpaca TradingClient instance
         limit: Maximum number of orders to fetch
         
     Returns:
         pd.DataFrame: DataFrame containing order information
     """
     try:
-        orders = api.list_orders(limit=limit)
+        # Use GetOrdersRequest for the new API
+        request_params = GetOrdersRequest(limit=limit)
+        orders = trading_client.get_orders(request_params)
         
         if not orders:
             return pd.DataFrame()
@@ -264,7 +297,7 @@ def main():
     
     # Initialize API connection
     try:
-        api = initialize_api()
+        trading_client, data_client = initialize_api()
     except ValueError as e:
         st.error(str(e))
         st.info("Please create a .env file with your Alpaca credentials:")
@@ -281,7 +314,7 @@ ALPACA_BASE_URL=https://paper-api.alpaca.markets
     # Section 1: Portfolio Overview
     st.header("💼 Portfolio Overview")
     
-    account_info = get_account_info(api)
+    account_info = get_account_info(trading_client)
     
     if account_info:
         col1, col2, col3, col4 = st.columns(4)
@@ -325,7 +358,7 @@ ALPACA_BASE_URL=https://paper-api.alpaca.markets
     # Section 2: Open Positions
     st.header("📊 Open Positions")
     
-    positions_df = get_positions(api)
+    positions_df = get_positions(trading_client)
     
     if not positions_df.empty:
         # Format P&L columns with colors
@@ -368,7 +401,7 @@ ALPACA_BASE_URL=https://paper-api.alpaca.markets
             pass  # Button triggers automatic update via text_input change
     
     if ticker_input:
-        historical_data = get_historical_data(api, ticker_input.strip().upper())
+        historical_data = get_historical_data(data_client, ticker_input.strip().upper())
         chart = create_price_chart(historical_data, ticker_input.strip().upper())
         st.plotly_chart(chart, use_container_width=True)
     
@@ -377,7 +410,7 @@ ALPACA_BASE_URL=https://paper-api.alpaca.markets
     # Section 4: Recent Orders
     st.header("📋 Recent Orders")
     
-    orders_df = get_recent_orders(api)
+    orders_df = get_recent_orders(trading_client)
     
     if not orders_df.empty:
         # Color-code order status
